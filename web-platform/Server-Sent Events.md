@@ -5,123 +5,69 @@ status: growing
 
 # Server-Sent Events
 
-> One-way push, server → client, over a plain HTTP connection. You own the connection lifecycle and the heartbeat.
+> One-way push, server → client, over a plain HTTP connection. `EventSource` reconnects after a dropped connection, but missed events are lost unless the server sends `id:` and replays from `Last-Event-ID`; the server owns the heartbeat and cleanup.
 
 Here we have an example how we can setup base SSE with js.
 
 We have to keep in mind that we should handle the connections, and usually need set up heartbeat for it. 
 
-On FE it will look like this, in example of react useEffect()
-Can use [EventSource](https://developer.mozilla.org/en-US/docs/Web/API/EventSource)
+The server sends a number every second. Two files, no dependencies: run `node server.js` and open `http://localhost:3000`.
 
-```TSX
-useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
+`server.js`
+
+```js
+const http = require("node:http");
+const fs = require("node:fs");
+
+http
+  .createServer((req, res) => {
+    if (req.url === "/") {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      return fs.createReadStream(`${__dirname}/index.html`).pipe(res);
     }
 
-    const es = new EventSource(`/api/board/${boardId}/events`);
+    if (req.url !== "/events") return res.writeHead(404).end();
 
-    const parseEventData = (raw: string) => {
-      try {
-        return JSON.parse(raw) as Record<string, unknown>;
-      } catch (err) {
-        console.error("Failed to parse SSE payload", err);
-        return null;
-      }
-    };
-
-    es.addEventListener("card-assigned", (event) => {
-      const data = parseEventData(event.data);
-      if (!data) return;
-
-      const cardId = data.id as string;
-      const user = data.assignee as { id: number } | undefined;
-      if (user) {
-        upsertUser(user);
-        updateCard(cardId, { assigneeId: user.id });
-      } else {
-        updateCard(cardId, { assigneeId: undefined });
-      }
+    // 1. this content type makes it SSE, and we never call res.end()
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
     });
 
-    es.addEventListener("card-updated", (event) => {
-      const data = parseEventData(event.data);
-      if (!data) return;
+    // 2. on reconnect the browser sends the last id it received
+    let n = Number(req.headers["last-event-id"] ?? 0);
 
-      const cardId = data.id as string;
-      const title = data.title as string | undefined;
-      const description = data.description as string | undefined;
-      const user = data.assignee as { id: number } | undefined;
+    // 3. a message is "field: value" lines, ended by an empty line
+    const timer = setInterval(() => {
+      n += 1;
+      res.write(`id: ${n}\ndata: ${n}\n\n`);
+    }, 1000);
 
-      if (user) {
-        upsertUser(user);
-      }
-
-      updateCard(cardId, {
-        title,
-        description,
-        assigneeId: user?.id,
-      });
-    });
-
-    es.onerror = () => {
-      console.error("SSE connection error");
-    };
-
-    return () => {
-      es.close();
-    };
-  }, [boardId, upsertUser, updateCard]);
+    // 4. clean up when the connection closes
+    res.on("close", () => clearInterval(timer));
+  })
+  .listen(3000);
 ```
 
-And on the BE side we should listen this endpoint, and send request 
+`index.html`
 
-```TS
-// GET /api/board/:id/events  (SSE)
-app.get("/api/board/:id/events", async (req, res) => {
-  const boardId = req.params.id;
+```html
+<!doctype html>
+<p id="output">waiting</p>
 
-  // SSE headers
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-  });
+<script>
+  const output = document.querySelector("#output");
+  const es = new EventSource("/events");
 
-  // helper to send one event
-  const sendEvent = (eventType: string, data: any) => {
-    res.write(`event: ${eventType}\n`);
-    res.write(`data: ${JSON.stringify(data)}\n\n`);
-  };
+  // runs for every message without an "event:" field
+  es.onmessage = (event) => (output.textContent = event.data);
 
-  // initial connection event
-  sendEvent("connected", { boardId });
-
-  // listeners (same event name as your emitter usage)
-  const handleCardAssigned = (data: any) => {
-    sendEvent("card-assigned", data);
-  };
-
-  const handleCardUpdated = (data: any) => {
-    sendEvent("card-updated", data);
-  };
-
-  mockEventEmitter.on("card-assigned", handleCardAssigned);
-  mockEventEmitter.on("card-updated", handleCardUpdated);
-
-  // heartbeats (keeps proxies happy)
-  const heartbeat = setInterval(() => res.write(":keep-alive\n\n"), 15_000);
-
-  // cleanup on disconnect
-  req.on("close", () => {
-    clearInterval(heartbeat);
-    mockEventEmitter.off("card-assigned", handleCardAssigned);
-    mockEventEmitter.off("card-updated", handleCardUpdated);
-    res.end();
-  });
-});
+  // the browser retries by itself after a dropped connection
+  es.onerror = () => (output.textContent = "reconnecting");
+</script>
 ```
+
+If a stream can stay quiet for long, also send a comment line such as `: ping\n\n` every few seconds, so proxies don't close it as idle.
 
 ## Sources
 
